@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const memory = @import("cuda_memory");
+const host_memory = @import("core").host_memory;
 const Context = @import("context.zig").Context;
 const Allocator = std.mem.Allocator;
 
@@ -15,6 +16,8 @@ pub const reserveBytes = memory.reserveBytes;
 pub const limitBytes = memory.limitBytes;
 pub const admit = memory.admit;
 pub const counts = memory.counts;
+
+pub const hostAdmissionInfo = host_memory.currentInfo;
 
 /// Keep config.json authoritative, including a present but malformed file. Only Mistral 5 uses params.json.
 pub fn modelContext(a: Allocator, io: std.Io, dir: []const u8) i64 {
