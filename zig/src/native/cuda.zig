@@ -170,8 +170,15 @@ pub const metal_spill = @import("metal_spill.zig");
 const open_family = @import("cuda_open.zig");
 pub const isSpecial = open_family.isSpecial;
 const record = @import("cuda_record.zig");
+/// Serializes host-mapped CUDA load checks through allocation inside this process.
+var host_embedding_load_mutex: std.Io.Mutex = .init;
 /// The engine for `o.dir`, or null with `problem` set when `refusal` names a flag or no CUDA family reads it.
 pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
+    return openPlanned(a, gpa, io, o, null, problem);
+}
+
+/// Opens from a switch's static estimate when supplied, while refreshing live pool readings before allocation.
+pub fn openPlanned(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, planned: ?api.LoadEstimate, problem: *[]const u8) !?api.Opened {
     const report = platform.optional_libraries.atBoundary();
     defer report.deinit();
     if (try refusals.startup(a, o, problem)) return null;
@@ -185,6 +192,12 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     // a model_index.json decides before any family's flags: MOSS-Image serves, registered video classes refuse
     const targets: refusals.Targets = .{ .built_sm = cuda.kernels.built_sm, .sms = cuda.kernels.target_sms, .with_kernels = cuda.kernels.available };
     const image_host = (try @import("cuda_pipeline.zig").admit(a, io, o, targets, cuda_device.selectedCapability, problem)) orelse return null;
+    if (planned != null) {
+        switch (image_host) {
+            .none => {},
+            else => return plannedPathRefusal(problem),
+        }
+    }
     switch (image_host) {
         .moss_image => return @import("moss_image_host.zig").open(a, gpa, io, o, problem),
         .ideogram46 => return @import("ideogram46_host.zig").open(a, gpa, io, o, problem),
@@ -196,17 +209,36 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = why;
         return null;
     }
-    if (o.myelin_day0) return @import("day0_cuda.zig").open(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "unlimited-ocr")) return @import("uocr_cuda.zig").open(a, gpa, io, o, problem);
-    if (std.mem.eql(u8, o.model_type, "qwen3")) return @import("cuda_qwen3.zig").open(a, gpa, io, o, problem, budget, windows);
-    const on_volta = (try @import("cuda_sm70_refusal.zig").isVolta(a, o, false, targets, cuda_device.selectedCapability, problem)) orelse return null;
-    switch (try open_family.specialOn(a, gpa, io, o, on_volta, problem)) {
-        .not_mine => if (open_family.isFlashNextQwen4MoeOn(gpa, io, o, on_volta)) return openWith(@import("flashnext").qwen4_moe_native, a, gpa, io, o, problem),
-        .opened => |engine| return engine,
+    if (o.myelin_day0) {
+        if (planned != null) return plannedPathRefusal(problem);
+        return @import("day0_cuda.zig").open(a, gpa, io, o, problem);
     }
-    inline for (registry) |F| if (std.mem.eql(u8, o.model_type, F.model_type) and open_family.ranked(F, o)) return openWith(F, a, gpa, io, o, problem);
+    if (std.mem.eql(u8, o.model_type, "unlimited-ocr")) {
+        if (planned != null) return plannedPathRefusal(problem);
+        return @import("uocr_cuda.zig").open(a, gpa, io, o, problem);
+    }
+    if (std.mem.eql(u8, o.model_type, "qwen3")) {
+        if (planned != null) return plannedPathRefusal(problem);
+        return @import("cuda_qwen3.zig").open(a, gpa, io, o, problem, budget, windows);
+    }
+    const on_volta = (try @import("cuda_sm70_refusal.zig").isVolta(a, o, false, targets, cuda_device.selectedCapability, problem)) orelse return null;
+    // A non-registry special opener cannot consume this registry family's estimate. Reject it
+    // before it allocates; the planned switch must not load and then discard a different backend.
+    if (planned != null and open_family.isSpecialOn(a, io, o, on_volta)) return plannedPathRefusal(problem);
+    switch (try open_family.specialOn(a, gpa, io, o, on_volta, problem)) {
+        .not_mine => if (open_family.isFlashNextQwen4MoeOn(gpa, io, o, on_volta)) return openWith(@import("flashnext").qwen4_moe_native, a, gpa, io, o, planned, problem),
+        .opened => |maybe_engine| {
+            const engine = maybe_engine orelse return null;
+            if (planned != null) {
+                engine.close(engine.ctx);
+                return plannedPathRefusal(problem);
+            }
+            return engine;
+        },
+    }
+    inline for (registry) |F| if (std.mem.eql(u8, o.model_type, F.model_type) and open_family.ranked(F, o)) return openWith(F, a, gpa, io, o, planned, problem);
     const at = @import("cuda_alias.zig").which(o.model_type);
-    inline for (registry, 0..) |F, i| if (at == i and open_family.ranked(F, o)) return openWith(F, a, gpa, io, o, problem);
+    inline for (registry, 0..) |F, i| if (at == i and open_family.ranked(F, o)) return openWith(F, a, gpa, io, o, planned, problem);
     inline for (registry) |F| if (comptime @hasDecl(F, "ranks")) if (std.mem.eql(u8, o.model_type, F.model_type)) {
         problem.* = F.ranks_refusal; // a family that serves only at its own --tp, and no other family took this one
         return null;
@@ -215,7 +247,13 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     problem.* = try std.fmt.allocPrint(a, "the native CUDA engine has no backend for {s} checkpoints yet", .{o.model_type});
     return null;
 }
-fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: api.Open, problem: *[]const u8) !?api.Opened {
+
+fn plannedPathRefusal(problem: *[]const u8) ?api.Opened {
+    problem.* = "the switch's CUDA load estimate does not match this backend path";
+    return null;
+}
+
+fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: api.Open, planned: ?api.LoadEstimate, problem: *[]const u8) !?api.Opened {
     // the placement and window come from the same plan the switch preflight reads (cuda_plan.zig)
     const resolved = (try cuda_plan.resolve(F, a, io, asked, problem)) orelse return null;
     const o = resolved.open;
@@ -275,27 +313,11 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
     var stamps = if (o.remote_prefill.produce != null) try @import("core").checkpoint_identity.Bound.stamp(gpa, io, o.dir) else null;
     defer if (stamps) |*b| b.deinit(); // the hand-off's name binds this load
     // the weights and pool come from the same plan the switch preflight reads (cuda_plan.zig)
-    const weighed = (try cuda_plan.weigh(F, a, io, &g.ctx, o, true, problem)) orelse return null;
-    const before = weighed.pool;
-    const weights = weighed.weights;
-    const held0 = weighed.held;
-    const admission = cuda_plan.shape(resolved, weighed);
-    // a family over hosts reads every rank's room after its load, by this budget, and admits by the smallest
-    const Probe = struct {
-        a: Allocator,
-        io: std.Io,
-        ctx: *const cuda.Context,
-        held: u64,
-        weights: u64,
-        problem: *[]const u8,
-        fn read(p: *anyopaque) ?u64 {
-            const self: *@This() = @ptrCast(@alignCast(p));
-            const now = (family_memory.poolCached(self.a, self.io, self.ctx, self.weights, self.problem) catch return null) orelse return null;
-            family_memory.noteParked(now, "the room this rank reports");
-            return now.room(cuda.usage(false).device - self.held);
-        }
-    };
-    var probe: Probe = .{ .a = a, .io = io, .ctx = &g.ctx, .held = held0, .weights = weights, .problem = problem };
+    const weighed = (try cuda_plan.weighWithEstimateLease(F, a, io, &g.ctx, o, true, planned, &host_embedding_load_mutex, problem)) orelse return null;
+    defer if (weighed.host_load_locked) host_embedding_load_mutex.unlock(io);
+    const held0 = weighed.held_device;
+    const held_host0 = weighed.held_host;
+    var placement_admission = (try cuda_plan.admitPlacement(F, a, io, &g.ctx, resolved, weighed, problem)) orelse return null;
     var opts: F.Options = .{ .context = @intCast(window), .drafts = o.drafts, .segments = segments, .slide = o.slide };
     if (comptime @hasField(F.Options, "stage")) opts.stage = @import("cuda_stage_ring.zig").ask(o);
     if (@import("cuda_stage_ring.zig").other(F)) |why| { // TF_STAGE_RANK=0 on another family: not one engine silently
@@ -303,11 +325,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         return null;
     }
     if (!family_options.setBound(F, o, &opts, if (stamps) |*b| b else null, problem)) return null;
-    if (@hasField(F.Options, "room")) opts.room = .{ .ctx = &probe, .read = Probe.read };
-    if (admission.device_need > (admission.device.room() orelse 0)) {
-        problem.* = try std.fmt.allocPrint(a, "the checkpoint's {d:.1} GiB of weights do not fit the {d:.1} GiB the CUDA memory budget grants ({d:.1} GiB free less a {d:.1} GiB reserve{s}); free device memory or adjust TENSORFOLD_MEMORY_RESERVE_GIB / TENSORFOLD_CUDA_MEMORY_LIMIT_GB", .{ toGib(weights), toGib(before.room(held0)), toGib(before.free), toGib(before.reserve), if (before.limit != null) ", under TENSORFOLD_CUDA_MEMORY_LIMIT_GB" else "" });
-        return null;
-    }
+    if (@hasField(F.Options, "room")) opts.room = .{ .ctx = &placement_admission.probe, .read = family_memory.RoomProbe.read };
     const loaded = F.open(gpa, io, &g.ctx, o.dir, kernels, opts) catch |e| {
         cuda.tp_watch.fail(@errorName(e)); // a family over hosts: its other ranks stop with this error
         if (@import("sys").optional_libraries.explain(e) orelse (if (@hasDecl(F, "explains_open")) F.explain(null, e) else null) orelse cuda.tp_watch.explain(e)) |text| {
@@ -359,15 +377,32 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
     var served = try drafted.wrap(F, a, gpa, io, loaded, o, problem) orelse return null;
     defer if (!opened) served.close(gpa);
     if (!try record.arm(a, loaded, &served, rec, problem)) return null;
-    const model = cuda.usage(false).device - held0;
-    const after = try family_memory.poolCached(a, io, &g.ctx, weights, problem) orelse return null;
+    const model_usage = cuda.usage(false);
+    const model_device = std.math.sub(u64, model_usage.device, held0) catch {
+        problem.* = "tracked CUDA device allocations fell below their load baseline; refusing memory admission";
+        return null;
+    };
+    const pinned_model = family_memory.pinnedResidentBytes(F, loaded, held_host0, model_usage.host) orelse {
+        problem.* = "tracked pinned-host allocations fell below their load baseline; refusing memory admission";
+        return null;
+    };
+    const after = try family_memory.poolCached(a, io, &g.ctx, placement_admission.placement.checkpoint_cache_bytes, problem) orelse return null;
     family_memory.noteParked(after, "the CUDA memory budget");
+    const model = family_memory.effectiveHeld(model_device, pinned_model, after.unified) orelse {
+        problem.* = "the model's post-load device and unified pinned-host allocations overflow the CUDA memory cap accounting";
+        return null;
+    };
+    const total_held = family_memory.effectiveHeld(model_usage.device, model_usage.host, after.unified) orelse {
+        problem.* = "all live CUDA and pinned-host allocations overflow the CUDA memory cap accounting";
+        return null;
+    };
+    const pool_room = after.room(total_held);
     const L = @TypeOf(loaded); // a family's Loaded may leave out a learner and a lone driver
     const learn_bytes: usize = if (@hasField(L, "learn_bytes")) loaded.learn_bytes else 0;
-    const host_cache = try kv_pages.placeHost(F, a, loaded, o, after.room(model), @intCast(window), served.stream_bytes, problem) orelse return null;
+    const host_cache = try kv_pages.placeHost(F, a, loaded, o, pool_room, @intCast(window), served.stream_bytes, problem) orelse return null;
     // The old floor sizes staging only; the final cache follows stream admission.
     const staging_budget = if (host_cache and @hasDecl(F, "snap_save")) budget.hostCacheBytes(a, io, o.prompt_cache_gib orelse 8, std.math.maxInt(u64), 0, false) else 0;
-    var room = try @import("cuda_startup_costs.zig").room(a, served.prepare, try kv_pages.startupRoom(F, a, loaded, o, after.room(model), staging_budget, problem) orelse return null, problem) orelse return null;
+    var room = try @import("cuda_startup_costs.zig").room(a, served.prepare, try kv_pages.startupRoom(F, a, loaded, o, pool_room, staging_budget, problem) orelse return null, problem) orelse return null;
     var low: []const u8 = ""; // names the rank whose room bounds the streams, when it is not this one
     if (@hasField(@TypeOf(loaded), "peer_room")) if (loaded.peer_room) |pr| if (pr.bytes < room) {
         room = pr.bytes;
@@ -389,7 +424,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
         return null;
     };
     var pool_sizing: ?api.CudaPoolSizing = null;
-    if (!try @import("cuda_pool_after_warmup.zig").apply(F, a, gpa, io, &g.ctx, loaded, o, &served, weights, held0, after, &counted, &pool_sizing, problem)) return null;
+    if (!try @import("cuda_pool_after_warmup.zig").apply(F, a, gpa, io, &g.ctx, loaded, o, &served, placement_admission.placement.checkpoint_cache_bytes, after, &counted, &pool_sizing, problem)) return null;
     paged = counted.paged;
     const h = try gpa.create(Host);
     errdefer gpa.destroy(h);

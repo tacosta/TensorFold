@@ -38,6 +38,45 @@ pub const Domain = struct {
 /// How a backend proves a closed generation released the bytes it owned; .none refuses a switch.
 pub const Release = enum { none, cuda_process_ledger };
 
+/// Host-side load commitments and their distinct effect on device weight accounting.
+pub const HostLoadEstimate = struct {
+    /// Bytes that stay resident in host RAM, including alignment and mapped-layout padding.
+    persistent: u64 = 0,
+    /// Peak host-side staging bytes used while the family loads.
+    host_load_staging: u64 = 0,
+    /// Optional complete host startup peak when a family has a more exact phase estimate.
+    host_startup_peak: ?u64 = null,
+    /// Fixed host bytes retained while serving.
+    host_serving: u64 = 0,
+    /// Additional host bytes that a later load phase commits alongside the serving allocation.
+    host_future_commitment: u64 = 0,
+    /// Checkpoint source bytes omitted from device residency because their host copy serves them.
+    /// This can differ from `persistent`, which is the actual host allocation size.
+    device_weight_bytes_removed: u64 = 0,
+
+    pub fn peak(p: HostLoadEstimate) error{SizeOverflow}!u64 {
+        const loading = if (p.host_startup_peak) |n|
+            @max(p.persistent, n)
+        else
+            std.math.add(u64, p.persistent, p.host_load_staging) catch return error.SizeOverflow;
+        const serving = @max(p.persistent, p.host_serving);
+        const committed = std.math.add(u64, serving, p.host_future_commitment) catch return error.SizeOverflow;
+        return @max(loading, committed);
+    }
+
+    pub fn hasCommitments(p: HostLoadEstimate) bool {
+        return p.persistent != 0 or p.host_load_staging != 0 or p.host_startup_peak != null or p.host_serving != 0 or p.host_future_commitment != 0;
+    }
+};
+
+/// The immutable byte estimate a loader plan can reuse after refreshing live memory readings.
+pub const LoadEstimate = struct {
+    device_weights: u64 = 0,
+    device_load_staging: u64 = 0,
+    checkpoint_cache_bytes: u64 = 0,
+    host: HostLoadEstimate = .{},
+};
+
 /// A backend's non-loading admission plan for a checkpoint: the placement it resolved and what it needs, per domain.
 pub const Plan = struct {
     /// The checkpoint after the backend's own resolution: aliases applied, effective rank/topology and vision tower.
@@ -50,6 +89,8 @@ pub const Plan = struct {
     device_need: u64 = 0,
     /// The host-side bytes the same plan needs (pinned staging, host-mapped weights), where it can prove them.
     host_need: u64 = 0,
+    /// Static load sizing shared with the loader; the loader refreshes only live pool readings before allocation.
+    load: ?LoadEstimate = null,
     device: Domain = .{},
     host: Domain = .{},
     /// The evidence this backend can give after a close; .none means a switch must not start.

@@ -384,7 +384,7 @@ fn loadModel(
         .release_tokenizer_json = up.text.release_tokenizer_json,
         .model_type = model_type,
         .workspace_model = workspace_model,
-        .reopen = .{ .ctx = &closer, .open = Reopen.open, .close_held = Reopen.closeHeld, .halt_held = Closer.halt, .replace = Reopen.replace },
+        .reopen = .{ .ctx = &closer, .open = Reopen.open, .open_planned = Reopen.openPlanned, .close_held = Reopen.closeHeld, .halt_held = Closer.halt, .replace = Reopen.replace },
         .sampling = default_sampling,
         .instruct = instruct,
         .environ = init.environ_map,
@@ -439,6 +439,10 @@ const Reopen = struct {
     fn open(ctx: *anyopaque, a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dir: []const u8, mt: []const u8, cargs: cli.Args, problem: *[]const u8) anyerror!?api.Opened {
         _ = ctx;
         return engines.open(a, gpa, io, dir, mt, cargs, problem);
+    }
+    fn openPlanned(ctx: *anyopaque, a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dir: []const u8, mt: []const u8, cargs: cli.Args, plan: api.Plan, problem: *[]const u8) anyerror!?api.Opened {
+        _ = ctx;
+        return engines.openPlanned(a, gpa, io, dir, mt, cargs, plan, problem);
     }
     fn closeHeld(ctx: *anyopaque) void {
         const c: *Closer = @ptrCast(@alignCast(ctx));

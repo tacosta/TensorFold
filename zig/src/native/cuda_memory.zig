@@ -1,8 +1,12 @@
 //! CUDA memory admission arithmetic, and the host pool read from /proc/meminfo and validated, without a device.
 const cuda = @import("cuda");
 const std = @import("std");
+const api = @import("engine_api");
 const parked_pages = @import("parked_pages.zig");
 const gib: f64 = 1 << 30;
+
+/// The same host commitment value travels through native admission and the server's switch plan.
+pub const HostEmbeddingPlan = api.HostLoadEstimate;
 
 /// Bytes of the checkpoint's safetensors (the weight map's files, else the folder's own), near enough to refuse early.
 pub fn weightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !u64 {
@@ -114,6 +118,23 @@ pub fn hostCacheBudget(asked: ?f64, available: u64, room: u64, streams: u64, uni
         return @min(want, available / 2);
     }
     return if (unified) automaticCache(left, 8 << 30) else @min(8 << 30, available / 2);
+}
+
+/// Physical host room for an explicit mapped allocation, including free pages parked on per-CPU lists.
+pub fn hostPinnedRoom(a: std.mem.Allocator, io: std.Io, reserve_text: ?[]const u8) ?u64 {
+    const m = hostMemInfo(a, io) orelse return null;
+    const reserve = reserveBytes(reserve_text, m.total, false) catch return null;
+    return m.available -| reserve;
+}
+
+/// The OS's physical memory counts, with Linux's parked pages included; null when they cannot be measured.
+pub fn hostMemInfo(a: std.mem.Allocator, io: std.Io) ?MemInfo {
+    if (@import("builtin").os.tag == .windows) return windowsMem();
+    const text = procText(a, io, "/proc/meminfo") orelse return null;
+    defer a.free(text);
+    const zones = procText(a, io, "/proc/zoneinfo");
+    defer if (zones) |bytes| a.free(bytes);
+    return counting(meminfo(text) orelse return null, zones);
 }
 
 /// What GlobalMemoryStatusEx says about physical memory, in bytes (Windows; null where the call fails).

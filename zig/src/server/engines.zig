@@ -75,6 +75,19 @@ pub fn linkRefusal(args: cli.Args) ?[]const u8 {
 
 /// The engine for the checkpoint in ``dir``, or null with ``problem`` set.
 pub fn open(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_type: []const u8, args: cli.Args, problem: *[]const u8) !?Opened {
+    return openWithPlan(a, gpa, io, dir, model_type, args, null, problem);
+}
+
+/// Opens a model-switch candidate with the plan that was admitted before teardown.
+pub fn openPlanned(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_type: []const u8, args: cli.Args, admitted: api.Plan, problem: *[]const u8) !?Opened {
+    if (!std.mem.eql(u8, dir, admitted.open.dir) or !std.mem.eql(u8, model_type, admitted.open.model_type)) {
+        problem.* = "the candidate no longer matches its admitted engine plan";
+        return null;
+    }
+    return openWithPlan(a, gpa, io, dir, model_type, args, admitted, problem);
+}
+
+fn openWithPlan(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_type: []const u8, args: cli.Args, admitted: ?api.Plan, problem: *[]const u8) !?Opened {
     if (linkRefusal(args)) |why| {
         problem.* = why;
         return null;
@@ -94,7 +107,15 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_typ
         problem.* = "--record writes rows from the CUDA engine only so far: serve without --record";
         return null;
     }
-    const opened = (try native.open(a, gpa, io, try released(a, io, dir, model_type, args), problem)) orelse return null;
+    const o = try released(a, io, dir, model_type, args);
+    const opened = if (admitted) |p| blk: {
+        if (p.load) |load| {
+            if (comptime @hasDecl(native, "openPlanned")) break :blk (try native.openPlanned(a, gpa, io, o, load, problem)) orelse return null;
+            problem.* = "this backend cannot consume the candidate's admitted load estimate";
+            return null;
+        }
+        break :blk (try native.open(a, gpa, io, o, problem)) orelse return null;
+    } else (try native.open(a, gpa, io, o, problem)) orelse return null;
     errdefer opened.close(opened.ctx);
     if (args.stall_ns > 0) {
         const configure = opened.engine.vtable.configure_stall orelse {

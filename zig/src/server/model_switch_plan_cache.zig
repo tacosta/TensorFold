@@ -1,6 +1,7 @@
 //! A small fixed cache of a backend plan per candidate folder (#4816): an unchanged folder is not planned again.
 const std = @import("std");
 const api = @import("engine_api");
+const sys = @import("sys");
 const Allocator = std.mem.Allocator;
 
 /// The backend planner a cache miss calls, exactly as the switch's own `plan_make`.
@@ -112,8 +113,12 @@ pub const Cache = struct {
 
 /// The whole key: the folder's files, the process ledger and the resident generation the plan was priced under.
 pub fn stamp(a: Allocator, io: std.Io, dir: []const u8, owned: api.Owned, resident: []const u8) [32]u8 {
+    return stampFromFolder(folderStamp(a, io, dir), owned, resident);
+}
+
+/// The whole key when the caller already captured the folder identity for its plan/open handoff.
+pub fn stampFromFolder(files: [32]u8, owned: api.Owned, resident: []const u8) [32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
-    const files = folderStamp(a, io, dir);
     h.update(&files);
     h.update(std.mem.asBytes(&owned));
     h.update(resident);
@@ -134,6 +139,7 @@ fn copyPlan(a: Allocator, p: api.Plan) !api.Plan {
         .weights = p.weights,
         .device_need = p.device_need,
         .host_need = p.host_need,
+        .load = p.load,
         .device = p.device,
         .host = p.host,
         .release = p.release,
@@ -142,7 +148,26 @@ fn copyPlan(a: Allocator, p: api.Plan) !api.Plan {
     };
 }
 
-/// A folder's identity while unchanged: the directory itself and every entry's name, size, mtime and inode.
+test "cached model-switch plans retain the immutable load estimate" {
+    const a = std.testing.allocator;
+    const original: api.Plan = .{
+        .open = .{ .dir = "candidate", .model_type = "lfm2_moe" },
+        .load = .{
+            .device_weights = 70,
+            .device_load_staging = 9,
+            .checkpoint_cache_bytes = 100,
+            .host = .{ .persistent = 33, .device_weight_bytes_removed = 30 },
+        },
+    };
+    const copied = try copyPlan(a, original);
+    defer a.free(copied.open.dir);
+    defer a.free(copied.open.model_type);
+    defer a.free(copied.unavailable);
+    try std.testing.expectEqualStrings("candidate", copied.open.dir);
+    try std.testing.expectEqual(original.load, copied.load);
+}
+
+/// A folder's metadata identity: its inode and each non-lock entry's name, kind, size, mtime and inode.
 pub fn folderStamp(a: Allocator, io: std.Io, dir: []const u8) [32]u8 {
     _ = a;
     var h = std.crypto.hash.sha2.Sha256.init(.{});
@@ -151,7 +176,6 @@ pub fn folderStamp(a: Allocator, io: std.Io, dir: []const u8) [32]u8 {
         h.update("missing");
         return h.finalResult();
     };
-    h.update(std.mem.asBytes(&dir_st.mtime.nanoseconds));
     h.update(std.mem.asBytes(&dir_st.inode));
     var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch {
         h.update("unreadable");
@@ -161,6 +185,7 @@ pub fn folderStamp(a: Allocator, io: std.Io, dir: []const u8) [32]u8 {
     var it = d.iterate();
     var count: u64 = 0;
     while (it.next(io) catch null) |e| {
+        if (sys.folder_lock.isLockFile(e.name)) continue; // Windows stores the serving lease here; it is not model input
         h.update(e.name);
         h.update(std.mem.asBytes(&e.kind));
         const es = d.statFile(io, e.name, .{}) catch {

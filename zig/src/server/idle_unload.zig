@@ -16,6 +16,8 @@ pub const Reopen = struct {
     ctx: *anyopaque,
     /// `engines.open`'s shape: the engine for `dir`/`model_type` with `args`, or null with `problem` set.
     open: *const fn (ctx: *anyopaque, a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_type: []const u8, args: cli.Args, problem: *[]const u8) anyerror!?api.Opened,
+    /// Model-switch-only open with the admitted static plan; ordinary idle reloads still remeasure.
+    open_planned: ?*const fn (ctx: *anyopaque, a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_type: []const u8, args: cli.Args, plan: api.Plan, problem: *[]const u8) anyerror!?api.Opened = null,
     /// Closes the current process-owned engine once; retains its info scratch until replacement or teardown.
     close_held: *const fn (ctx: *anyopaque) void,
     /// Adopts `opened` and its scratch; close the engine before freeing the scratch.
@@ -338,10 +340,18 @@ pub fn reload(m: *Manager, srv: *server_mod.Server, reply: Allocator, problem_ou
 
 /// `reload` for another checkpoint too; `outcome` says whether THIS call opened its candidate or found one published.
 pub fn reloadAt(m: *Manager, srv: *server_mod.Server, reply: Allocator, dir: []const u8, model_type: []const u8, problem_out: *[]const u8, verify: ?Verify, outcome: *ReloadOutcome) error{ OutOfMemory, ReloadFailed, EngineOpenFailed }!void {
-    return reloadAtWithCancel(m, srv, reply, dir, model_type, problem_out, verify, outcome, null);
+    return reloadAtWithPlanAndCancel(m, srv, reply, dir, model_type, problem_out, verify, outcome, null, null);
+}
+/// A model-switch reload with the static plan admitted before the previous engine was closed.
+pub fn reloadAtPlanned(m: *Manager, srv: *server_mod.Server, reply: Allocator, dir: []const u8, model_type: []const u8, problem_out: *[]const u8, verify: ?Verify, outcome: *ReloadOutcome, plan: api.Plan) error{ OutOfMemory, ReloadFailed, EngineOpenFailed }!void {
+    return reloadAtWithPlanAndCancel(m, srv, reply, dir, model_type, problem_out, verify, outcome, plan, null);
 }
 /// `reloadAt` wired to an optional client-disconnect probe so disconnected wake waiters trigger rollback.
 pub fn reloadAtWithCancel(m: *Manager, srv: *server_mod.Server, reply: Allocator, dir: []const u8, model_type: []const u8, problem_out: *[]const u8, verify: ?Verify, outcome: *ReloadOutcome, cancel: ?WakeCancel) error{ OutOfMemory, ReloadFailed, EngineOpenFailed }!void {
+    return reloadAtWithPlanAndCancel(m, srv, reply, dir, model_type, problem_out, verify, outcome, null, cancel);
+}
+
+fn reloadAtWithPlanAndCancel(m: *Manager, srv: *server_mod.Server, reply: Allocator, dir: []const u8, model_type: []const u8, problem_out: *[]const u8, verify: ?Verify, outcome: *ReloadOutcome, planned: ?api.Plan, cancel: ?WakeCancel) error{ OutOfMemory, ReloadFailed, EngineOpenFailed }!void {
     m.mutex.lockUncancelable(m.io);
     var joined_waiter: ?u64 = null;
     while (m.state == .loading or m.state == .rolling_back) {
@@ -401,7 +411,15 @@ pub fn reloadAtWithCancel(m: *Manager, srv: *server_mod.Server, reply: Allocator
     scratch.* = .init(m.gpa);
     errdefer @import("idle_unload_closer.zig").destroyScratch(scratch);
     var problem: []const u8 = "";
-    const opened = (m.re.open(m.re.ctx, scratch.allocator(), m.gpa, m.io, dir, model_type, m.args, &problem) catch {
+    const open_result = if (planned) |plan| blk: {
+        if (m.re.open_planned) |open_planned| break :blk open_planned(m.re.ctx, scratch.allocator(), m.gpa, m.io, dir, model_type, m.args, plan, &problem);
+        if (plan.load != null) {
+            problem_out.* = "the idle reload path cannot consume the candidate's admitted load estimate";
+            return error.ReloadFailed;
+        }
+        break :blk m.re.open(m.re.ctx, scratch.allocator(), m.gpa, m.io, dir, model_type, m.args, &problem);
+    } else m.re.open(m.re.ctx, scratch.allocator(), m.gpa, m.io, dir, model_type, m.args, &problem);
+    const opened = (open_result catch {
         problem_out.* = try reply.dupe(u8, problem);
         return error.EngineOpenFailed;
     }) orelse {

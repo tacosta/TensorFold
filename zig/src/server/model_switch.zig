@@ -477,9 +477,22 @@ fn proveRelease(srv: *Server, sw: *Switch) bool {
 fn openCandidate(srv: *Server, sw: *Switch, stage: *stage_mod.Stage, a: Allocator, why: *[]const u8) !?api.Opened {
     const g = stage.gen.?;
     var vc: VerifyCtx = .{ .sw = sw, .gpa = srv.gpa, .io = srv.io, .text = stage.text, .dir = g.dir, .model_type = g.model_type };
+    const plan = sw.plan orelse {
+        why.* = "the candidate's admitted plan was lost before loading";
+        return error.LoadFailed;
+    };
+    const expected_stamp = stage.folder_stamp orelse {
+        why.* = "the candidate's checkpoint identity was not retained with its admitted plan";
+        return error.LoadFailed;
+    };
+    const current_stamp = plan_cache.folderStamp(a, srv.io, g.dir);
+    if (!std.mem.eql(u8, expected_stamp[0..], current_stamp[0..])) {
+        why.* = "the candidate checkpoint changed after admission; submit the switch again to re-plan it";
+        return error.LoadFailed;
+    }
     if (srv.idle_manager) |m| {
         var outcome: idle_unload.ReloadOutcome = .opened;
-        idle_unload.reloadAt(m, srv, a, g.dir, g.model_type, why, .{ .ctx = @ptrCast(&vc), .check = verify }, &outcome) catch |e| switch (e) {
+        idle_unload.reloadAtPlanned(m, srv, a, g.dir, g.model_type, why, .{ .ctx = @ptrCast(&vc), .check = verify }, &outcome, plan) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EngineOpenFailed => return error.LoadFailed,
             error.ReloadFailed => {
@@ -499,7 +512,13 @@ fn openCandidate(srv: *Server, sw: *Switch, stage: *stage_mod.Stage, a: Allocato
     var keep = false;
     defer if (!keep) @import("idle_unload_closer.zig").destroyScratch(scratch);
     var opened_why: []const u8 = "";
-    const opened = (re.open(re.ctx, scratch.allocator(), srv.gpa, srv.io, g.dir, g.model_type, sw.args, &opened_why) catch {
+    const open_result = if (re.open_planned) |open_planned| blk: {
+        break :blk open_planned(re.ctx, scratch.allocator(), srv.gpa, srv.io, g.dir, g.model_type, sw.args, plan, &opened_why);
+    } else if (plan.load != null) {
+        why.* = "the candidate's admitted load estimate cannot reach the backend open path";
+        return error.LoadFailed;
+    } else re.open(re.ctx, scratch.allocator(), srv.gpa, srv.io, g.dir, g.model_type, sw.args, &opened_why);
+    const opened = (open_result catch {
         why.* = try a.dupe(u8, opened_why); // copied while the source allocator is still alive
         return error.LoadFailed;
     }) orelse {

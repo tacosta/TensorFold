@@ -20,6 +20,7 @@ pub const Stage = struct {
     dir: []const u8 = "",
     model_type: []const u8 = "",
     plan: ?api.Plan = null,
+    folder_stamp: ?[32]u8 = null,
     text: switch_text.Identity = .{},
     hold: ?api.originals.Hold = null,
     gen: ?*Generation = null,
@@ -58,6 +59,8 @@ pub fn candidate(srv: *Server, sw: *Switch, stage: *Stage, a: Allocator, model: 
     if (switch_mod.snapshotMoved(sw, model, stage.dir))
         return .{ .code = 400, .message = "the startup target now resolves to a cached snapshot this server did not start from: name that folder in --allow-switch to switch to it", .name = "startup_snapshot_moved" };
     const sa = stage.arena.allocator();
+    // Pin identity before reading config.json or constructing the request the planner consumes.
+    const folder_stamp = plan_cache.folderStamp(sa, srv.io, stage.dir);
     // the backend's own planner: the same one the cold path opens with, over this server's effective arguments
     const make = sw.plan_make orelse return .{ .code = 503, .message = "this build's backend has no non-loading checkpoint planner, so a switch cannot admit a candidate", .name = "model_plan_unavailable" };
     const candidate_type = modelType(sa, srv.io, stage.dir, &problem) orelse
@@ -70,7 +73,7 @@ pub fn candidate(srv: *Server, sw: *Switch, stage: *Stage, a: Allocator, model: 
     // one plan per folder and live state; the cache keeps both fits and refusals
     const owned_now = if (sw.owned) |read| read() else api.Owned{};
     const resident = if (sw.gen) |g| g.dir else "";
-    const stamp = plan_cache.stamp(sa, srv.io, stage.dir, owned_now, resident);
+    const stamp = plan_cache.stampFromFolder(folder_stamp, owned_now, resident);
     const answer = sw.cache.plan(sa, srv.gpa, srv.io, stage.dir, stamp, make, open, &problem) catch |e| switch (e) {
         error.OutOfMemory => return outOfMemory(),
         else => return .{ .code = 503, .message = "the candidate's plan could not be computed", .name = "model_plan_unavailable" },
@@ -79,6 +82,9 @@ pub fn candidate(srv: *Server, sw: *Switch, stage: *Stage, a: Allocator, model: 
         .plan => |p| p,
         .refused => |why| return .{ .code = 503, .message = if (why.len > 0) why else "the candidate's plan cannot be established", .name = "model_plan_unavailable" },
     };
+    const planned_stamp = plan_cache.folderStamp(sa, srv.io, stage.dir);
+    if (!std.mem.eql(u8, folder_stamp[0..], planned_stamp[0..]))
+        return .{ .code = 503, .message = "the candidate checkpoint changed while it was being planned; submit the switch again to re-plan it", .name = "model_plan_unavailable" };
     stage.plan = plan;
     stage.model_type = sa.dupe(u8, plan.open.model_type) catch return outOfMemory();
     const live_type = if (sw.gen) |g| g.model_type else "";
@@ -126,6 +132,10 @@ pub fn candidate(srv: *Server, sw: *Switch, stage: *Stage, a: Allocator, model: 
     stage.hold = api.originals.serving(sa, stage.dir, sw.args.slide, &problem) catch return outOfMemory();
     // a folder that cannot be locked is served unheld, exactly as the cold start serves it
     if (stage.hold == null and problem.len > 0) log.line("{s}", .{switch_mod.escapeLog(sa, problem)});
+    const held_stamp = plan_cache.folderStamp(sa, srv.io, stage.dir);
+    if (!std.mem.eql(u8, folder_stamp[0..], held_stamp[0..]))
+        return .{ .code = 503, .message = "the candidate checkpoint changed before it could be held for loading; submit the switch again to re-plan it", .name = "model_plan_unavailable" };
+    stage.folder_stamp = folder_stamp;
     stage.gen = Generation.create(srv.gpa) catch return outOfMemory();
     const name = hub.servedName("", model, stage.dir);
     stage.gen.?.adopt(.{ .name = name, .dir = stage.dir, .model_type = stage.model_type, .text = stage.text, .hold = stage.hold }) catch
