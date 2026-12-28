@@ -3,6 +3,15 @@ const std = @import("std");
 
 pub fn steps(b: *std.Build, optimize: std.builtin.OptimizeMode, parent: *std.Build.Step) void {
     const core = b.createModule(.{ .root_source_file = b.path("zig/qwen4_core_host.zig"), .target = b.graph.host, .optimize = optimize });
+    const lanes = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = b.graph.host, .optimize = optimize });
+    core.addImport("lanes", lanes);
+    core.addImport("engine_api", b.createModule(.{
+        .root_source_file = b.path("zig/src/core/engine_api.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "lanes", .module = lanes }},
+    }));
+    const graph = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/forward_graph.zig"), .target = b.graph.host, .optimize = optimize });
     const ngram = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/ngram_geometry.zig"), .target = b.graph.host, .optimize = optimize });
     const unit = b.addTest(.{
         .root_module = b.createModule(.{
@@ -10,7 +19,7 @@ pub fn steps(b: *std.Build, optimize: std.builtin.OptimizeMode, parent: *std.Bui
             .target = b.graph.host,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "hybrid_ngram", .module = ngram } },
+            .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "hybrid_graph", .module = graph }, .{ .name = "hybrid_ngram", .module = ngram } },
         }),
     });
     @import("qwen4_fused_router_metal_host.zig").wire(b, unit.root_module);
