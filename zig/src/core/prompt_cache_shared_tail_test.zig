@@ -182,7 +182,7 @@ test "shared prefix: default main and radix eviction protect shared cuts while d
 
     // Opt-in decayed_resume keeps its frozen cohort-aging order so stale cohorts can still rotate out.
     s.eviction = .decayed_resume;
-    try t.expectEqual(@as(usize, 0), decay.victim(&s, null, &.{}, 0, false, main_victim));
+    try t.expectEqual(@as(usize, 0), decay.victimEligible(&s, null, &.{}, 0, false, main_victim, null));
     s.eviction = .main;
 
     // When all entries are shared, fallback still evicts the oldest shared entry cleanly (no deadlock).
