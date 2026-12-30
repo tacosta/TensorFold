@@ -691,7 +691,7 @@ Admit converted NemoChonk Nano packed-MXFP4 checkpoints and score-space router b
 
 - perf(tokenizer): stack-allocate TikToken BPE, index specials, and add ASCII fast paths (#12018). Thanks to @joshuaswarren.
 
-- Flash Next CUDA: add default-off Qwen4 MTP QSA reuse policies for exact, step-zero, periodic and adaptive comparison; target QSA remains on the fresh path (#6545).
+- Flash Next CUDA: add default-off exact QSA selection reuse for the embedded Qwen4-35B-A3B MTP drafter; target QSA remains on the fresh path (#6545).
 
 - core: add openModelLazyPrefixes, expectSpan, and offset-sorted parallel pread (#12444). Thanks to @jayleaton.
 
