@@ -283,6 +283,8 @@ Admit converted NemoChonk Nano packed-MXFP4 checkpoints and score-space router b
 
 - Dispatch mixed Qwen4 UTQ expert rates in one grid and reuse dense weight tiles across decode rows on SM120 CUDA (#12882).
 
+- Flash Next CUDA: add default-off exact QSA selection reuse for the embedded Qwen4-35B-A3B MTP drafter; target QSA remains on the fresh path (#6545).
+
 - qwen4(cuda): fuse prompt attention residual writeback with next MLP HC norm on GB10 (`tf_q4wide_hc_norm`) (#8509, @jschmied)
 
 - Build zig_cache_restat test fixtures for Zig baseline CPU so cache keys stay deterministic across heterogeneous cores (#12951)
@@ -690,8 +692,6 @@ Admit converted NemoChonk Nano packed-MXFP4 checkpoints and score-space router b
 - gguf cpu: cover strided grouped attention lanes against the serial loop (#12487). Thanks to @jishnuvenugopal.
 
 - perf(tokenizer): stack-allocate TikToken BPE, index specials, and add ASCII fast paths (#12018). Thanks to @joshuaswarren.
-
-- Flash Next CUDA: add default-off exact QSA selection reuse for the embedded Qwen4-35B-A3B MTP drafter; target QSA remains on the fresh path (#6545).
 
 - core: add openModelLazyPrefixes, expectSpan, and offset-sorted parallel pread (#12444). Thanks to @jayleaton.
 
