@@ -15,6 +15,13 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const fc_sk = mtp.fc_sk;
         const pss_n = mtp.pss_n;
 
+        pub const GroupData = struct {
+            ds: []const *mtp.Draft,
+            nexts: []const []const u32,
+            rows: []const u64,
+            scores: bool,
+        };
+
         /// One piece of forwardHead: the head's layer over `m` rows from `input`.
         pub fn Piece(comptime O: type, comptime P: type) type {
             return struct {

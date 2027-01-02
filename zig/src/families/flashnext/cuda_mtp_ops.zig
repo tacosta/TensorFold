@@ -19,13 +19,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         const draw = @import("cuda_mtp_draw.zig").NS(S);
         const graph_tail = @import("cuda_graph_tail.zig").NS(S);
         const module = @This();
-        /// One group of lanes in the batched head's pass: the lanes' drafts, their rows and whether the head scores.
-        const Group = struct {
-            ds: []const *Draft,
-            nexts: []const []const u32,
-            rows: []const u64,
-            scores: bool,
-        };
+        const Group = pieces.GroupData;
         const dims = wt.dims;
         const streams = wt.streams;
         const wide = wt.wide;

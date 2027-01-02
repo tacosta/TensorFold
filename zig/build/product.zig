@@ -24,6 +24,7 @@ const Options = struct {
     nvcc: ?[]const u8,
     prebuilt: ?[]const u8,
     dspark16: ?[]const u8,
+    flashnext_qwen4_moe: bool,
     /// the first option given that the product does not read (a development build option, or none at all)
     other: ?[]const u8,
 
@@ -40,6 +41,7 @@ const Options = struct {
             .nvcc = b.option([]const u8, "nvcc", "nvcc (or a wrapper) that builds the kernel images"),
             .dspark16 = b.option([]const u8, "dspark16-src", "Optional pinned ALDRISE checkout for the Linux GB10 DSpark-16 backend"),
             .prebuilt = b.option([]const u8, "fatbins", "absolute directory of prebuilt <name>.fatbin files, each checked for its one SASS profile"),
+            .flashnext_qwen4_moe = @import("options.zig").flashnextQwen4Moe(b),
             .other = null,
         };
         o.other = undeclared(b); // last: it declares only what the lines above did not
@@ -86,6 +88,7 @@ fn refusal(b: *std.Build, name: []const u8, gpu: ?Gpu, o: Options) ?[]const u8 {
             if (os != .linux and os != .windows) return b.fmt("-Dgpu={s}: CUDA servers build for Linux and Windows targets", .{name});
         },
         .hip => {
+            if (o.flashnext_qwen4_moe) return "-Dflashnext-qwen4-moe requires a CUDA product build";
             for ([_][]const u8{ "nvcc", "fatbins" }) |option| {
                 if (b.user_input_options.contains(option)) return b.fmt("-D{s}: -Dgpu={s} builds HIP, where the CUDA options do not apply", .{ option, name });
             }

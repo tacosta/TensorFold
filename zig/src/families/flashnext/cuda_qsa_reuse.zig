@@ -76,8 +76,7 @@ pub fn NS(comptime S: geom.Shape) type {
                 self.previous = null;
                 if (!supported or rows != 1 or d.media != null or d.out.len < S.wide * 2 + anchor_bytes or k.reuse == null) return null;
                 const end = d.len + 1;
-                // Eager selection switches to the cluster kernel at long contexts, whose tie order differs.
-                // A captured MTP piece uses the ordinary selector, so exact reuse remains valid there.
+                // Capture keeps the ordinary selector; eager clustering remains fresh for exact ordering.
                 const cluster_selector = k.select_cl != null and selection_policy.clustered(1, end, S.index_ratio);
                 if (end <= S.dense_keys or (cluster_selector and !graph_uses_standard_selector)) return null;
                 const allow = prev != null and prev.? == d.len and d.len / S.index_ratio == end / S.index_ratio;
